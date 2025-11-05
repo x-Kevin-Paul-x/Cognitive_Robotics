@@ -24,7 +24,7 @@ class PathPlanner:
 
     def __init__(self, robot_id: int, end_effector_index: int,
                  table_height: float = 0.0,
-                 nominal_clearance: float = 0.28):
+                 nominal_clearance: float = 0.25):
         self.robot_id = robot_id
         self.ee_index = end_effector_index
         self.obstacle_ids: List[int] = []
@@ -50,10 +50,11 @@ class PathPlanner:
         self.obstacle_ids = list(body_ids)
 
     def _max_obstacle_height_near_path(self, a_xy: Tuple[float, float], b_xy: Tuple[float, float],
-                                       radius: float = 0.12) -> float:
+                                       radius: float = 0.15) -> float:
         """Estimate max obstacle top height near the straight XY corridor from a to b.
 
         Very conservative: checks obstacle base Z + a cube height margin if centroid near segment.
+        Increased radius for better clearance.
         """
         if not self.obstacle_ids:
             return self.table_height
@@ -78,8 +79,8 @@ class PathPlanner:
             px, py, pz = pos
             if point_seg_dist(px, py) <= radius:
                 # Cubes are ~0.05 tall (globalScaling=0.05 -> cube side ~0.05m), bases ~0.02
-                # Add a buffer margin.
-                top = max(pz + 0.06, self.table_height)
+                # Add a buffer margin for safety.
+                top = max(pz + 0.08, self.table_height)
                 max_h = max(max_h, top)
         return max_h
 
@@ -95,7 +96,7 @@ class PathPlanner:
         positions = [self._to_np(o.position) for o in detected_objects]
 
         # Neighbor count within radius to estimate clustering
-        neighbor_radius = 0.10
+        neighbor_radius = 0.12  # Slightly larger for better clustering detection
         nbr_counts: List[int] = []
         for i, pi in enumerate(positions):
             count = 0
@@ -114,6 +115,7 @@ class PathPlanner:
         def sort_key(idx: int):
             o = detected_objects[idx]
             area = getattr(o, 'area', 0.0)
+            # Prioritize isolated objects first, then by proximity and confidence
             return (nbr_counts[idx], dists[idx], -o.confidence, -area)
 
         order = sorted(range(len(detected_objects)), key=sort_key)
@@ -138,24 +140,27 @@ class PathPlanner:
             obs_xy.append(np.array(pos[:2]))
 
         if not obs_xy:
-            return 0.0  # Any yaw is fine
+            # Default yaw points from base to target
+            yaw_vec = target_xy - np.array([0.0, 0.0])
+            if np.linalg.norm(yaw_vec) < 1e-6:
+                return 0.0
+            return float(math.atan2(yaw_vec[1], yaw_vec[0]))
 
         # Compute a repulsive vector from nearby obstacles
         repulse = np.zeros(2)
         for o in obs_xy:
             v = target_xy - o
             r2 = float(np.dot(v, v)) + 1e-6
-            if r2 < (0.20 ** 2):  # consider neighbors within 20 cm
-                repulse += v / r2
+            if r2 < (0.25 ** 2):  # consider neighbors within 25 cm
+                repulse += v / (r2 ** 0.5)  # Smoother repulsion
 
         if np.linalg.norm(repulse) < 1e-6:
-            # Default yaw points from base to target (so arm approaches from outside)
+            # Default yaw points from base to target
             yaw_vec = target_xy - np.array([0.0, 0.0])
         else:
             yaw_vec = repulse
 
         yaw = float(math.atan2(yaw_vec[1], yaw_vec[0]))
-        # Align gripper opposing the vector (fingers open towards free space)
         return yaw
 
     # --------------------------- Path Generation --------------------------
@@ -178,8 +183,8 @@ class PathPlanner:
 
         # Compute safe Z above any nearby obstacles along the XY path
         corridor_h = self._max_obstacle_height_near_path((sx, sy), (gx, gy))
-        safe_z = max(self.table_height + self.nominal_clearance, corridor_h + 0.14)
-        safe_z = max(safe_z, sz, gz, 0.22)
+        safe_z = max(self.table_height + self.nominal_clearance, corridor_h + 0.16)
+        safe_z = max(safe_z, sz, gz, 0.24)  # Ensure reasonable minimum height
 
         # Build via points: start -> start@safeZ -> goal@safeZ -> goal
         via = [
@@ -196,7 +201,8 @@ class PathPlanner:
             b = np.array(via[i + 1], dtype=float)
             seg_len = float(np.linalg.norm(b - a))
             # Determine number of interpolation steps based on length and density
-            steps = max(2, int(math.ceil(seg_len / 0.03)) * max(1, waypoint_density))
+            # More waypoints for smoother motion
+            steps = max(3, int(math.ceil(seg_len / 0.025)) * max(1, waypoint_density))
             for t in np.linspace(0.0, 1.0, steps, endpoint=False if i < len(via) - 2 else True):
                 pos = tuple((1 - t) * a + t * b)
                 waypoints.append(Waypoint(position=pos, orientation=target_orn))

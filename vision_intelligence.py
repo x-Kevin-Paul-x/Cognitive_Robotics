@@ -17,25 +17,25 @@ class DetectedObject:
 class VisionSystem:
     """Computer vision system for object detection and classification."""
     
-    # Color ranges in HSV
+    # Color ranges in HSV - expanded and more robust
     COLOR_RANGES = {
         'red': [
-            (np.array([0, 100, 100]), np.array([10, 255, 255])),
-            (np.array([160, 100, 100]), np.array([180, 255, 255]))  # Red wraps around
+            (np.array([0, 70, 70]), np.array([10, 255, 255])),
+            (np.array([170, 70, 70]), np.array([180, 255, 255]))  # Red wraps around
         ],
         'blue': [
-            (np.array([100, 100, 100]), np.array([130, 255, 255]))
+            (np.array([90, 70, 70]), np.array([130, 255, 255]))
         ],
         'green': [
-            (np.array([40, 100, 100]), np.array([80, 255, 255]))
+            (np.array([35, 70, 70]), np.array([85, 255, 255]))
         ]
     }
     
-    # Base locations for each color
+    # Base locations for each color (updated to match new positions)
     BASE_LOCATIONS = {
-        'red': [-0.4, 0.5, 0.02],
-        'blue': [0.0, 0.6, 0.02],
-        'green': [0.4, 0.5, 0.02]
+        'red': [-0.25, 0.45, 0.02],
+        'blue': [0.0, 0.5, 0.02],
+        'green': [0.25, 0.45, 0.02]
     }
     
     def __init__(self, width=640, height=480):
@@ -45,16 +45,17 @@ class VisionSystem:
         
     def _configure_camera(self):
         """Configure camera parameters for optimal viewing."""
+        # Better camera position to see the picking zone clearly
         view_matrix = p.computeViewMatrixFromYawPitchRoll(
-            cameraTargetPosition=[0.3, 0.3, 0.1],
-            distance=1.0,
-            yaw=45,
-            pitch=-45,
+            cameraTargetPosition=[0.4, 0.25, 0.0],  # Center on picking zone
+            distance=0.8,  # Closer for better detail
+            yaw=0,  # Look straight down
+            pitch=-60,  # Steeper angle
             roll=0,
             upAxisIndex=2
         )
         proj_matrix = p.computeProjectionMatrixFOV(
-            fov=60,
+            fov=70,  # Wider field of view
             aspect=float(self.width) / self.height,
             nearVal=0.1,
             farVal=100.0
@@ -85,19 +86,27 @@ class VisionSystem:
         # Convert to HSV for color detection
         hsv = cv2.cvtColor(rgb_array[:, :, :3], cv2.COLOR_RGB2HSV)
         
-        # Apply Gaussian blur to reduce noise
-        hsv_blurred = cv2.GaussianBlur(hsv, (5, 5), 0)
+        # Apply bilateral filter to reduce noise while preserving edges
+        hsv_filtered = cv2.bilateralFilter(hsv, 9, 75, 75)
+        
+        # Also try direct RGB analysis for more robust detection
+        rgb_normalized = rgb_array[:, :, :3].astype(float) / 255.0
         
         for color_name, ranges in self.COLOR_RANGES.items():
-            # Create mask for this color
+            # Create mask for this color from HSV
             mask = np.zeros((self.height, self.width), dtype=np.uint8)
             for lower, upper in ranges:
-                mask |= cv2.inRange(hsv_blurred, lower, upper)
+                mask |= cv2.inRange(hsv_filtered, lower, upper)
+            
+            # Add RGB-based mask for more robust detection
+            rgb_mask = self._rgb_color_mask(rgb_normalized, color_name)
+            mask = cv2.bitwise_or(mask, rgb_mask)
             
             # Morphological operations to clean up mask
-            kernel = np.ones((5, 5), np.uint8)
-            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+            kernel = np.ones((3, 3), np.uint8)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
             mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+            mask = cv2.dilate(mask, kernel, iterations=1)
             
             # Find contours
             contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -105,8 +114,8 @@ class VisionSystem:
             for contour in contours:
                 area = cv2.contourArea(contour)
                 
-                # Filter by minimum area (cube should be visible enough)
-                if area < 200:  # Adjust based on cube size in image
+                # Lower minimum area threshold for better detection
+                if area < 100:  # More lenient threshold
                     continue
                 
                 # Get center of contour
@@ -141,7 +150,32 @@ class VisionSystem:
         # Remove duplicates (same object detected multiple times)
         detected_objects = self._remove_duplicates(detected_objects)
         
+        # Filter out objects outside reasonable workspace
+        detected_objects = [obj for obj in detected_objects 
+                          if 0.15 < obj.position[0] < 0.65 and 0.05 < obj.position[1] < 0.45]
+        
         return detected_objects
+    
+    def _rgb_color_mask(self, rgb_normalized: np.ndarray, color: str) -> np.ndarray:
+        """Create a mask based on RGB color dominance for more robust detection."""
+        r, g, b = rgb_normalized[:, :, 0], rgb_normalized[:, :, 1], rgb_normalized[:, :, 2]
+        
+        mask = np.zeros((self.height, self.width), dtype=np.uint8)
+        
+        if color == 'red':
+            # Red channel dominant and sufficiently bright
+            condition = (r > 0.4) & (r > g * 1.3) & (r > b * 1.3) & ((r + g + b) > 0.3)
+        elif color == 'blue':
+            # Blue channel dominant
+            condition = (b > 0.4) & (b > r * 1.3) & (b > g * 1.3) & ((r + g + b) > 0.3)
+        elif color == 'green':
+            # Green channel dominant
+            condition = (g > 0.4) & (g > r * 1.3) & (g > b * 1.3) & ((r + g + b) > 0.3)
+        else:
+            return mask
+        
+        mask[condition] = 255
+        return mask
     
     def _pixel_to_world(self, px: int, py: int, depth_array: np.ndarray) -> Tuple[float, float, float]:
         """Convert pixel coordinates to 3D world coordinates."""
@@ -176,7 +210,7 @@ class VisionSystem:
         # Adjust Z to be on surface (cubes are ~0.025m tall, center at half)
         return (world_coords[0], world_coords[1], 0.025)
     
-    def _remove_duplicates(self, objects: List[DetectedObject], threshold=0.05) -> List[DetectedObject]:
+    def _remove_duplicates(self, objects: List[DetectedObject], threshold=0.08) -> List[DetectedObject]:
         """Remove duplicate detections of the same object."""
         if not objects:
             return []
@@ -191,8 +225,8 @@ class VisionSystem:
                     np.array(obj.position) - np.array(unique_obj.position)
                 )
                 if dist < threshold and obj.color == unique_obj.color:
-                    # Keep the one with higher confidence
-                    if obj.confidence > unique_obj.confidence:
+                    # Keep the one with higher confidence and larger area
+                    if obj.confidence > unique_obj.confidence or obj.area > unique_obj.area:
                         unique_objects.remove(unique_obj)
                         unique_objects.append(obj)
                     is_duplicate = True

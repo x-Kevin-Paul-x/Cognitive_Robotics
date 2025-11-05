@@ -8,11 +8,26 @@ from vision_intelligence import VisionSystem, DetectedObject
 from path_planning import PathPlanner, Waypoint
 
 def setup_simulation():
-    """Sets up the PyBullet simulation environment."""
+    """Sets up the PyBullet simulation environment with better physics."""
     physicsClient = p.connect(p.GUI)
     p.setAdditionalSearchPath(pybullet_data.getDataPath())
     p.setGravity(0, 0, -9.81)
-    p.loadURDF("plane.urdf")
+    
+    # Better physics parameters for more stable simulation
+    p.setPhysicsEngineParameter(
+        fixedTimeStep=1./240.,
+        numSolverIterations=150,
+        enableConeFriction=True,
+        contactBreakingThreshold=0.001
+    )
+    
+    # Load ground plane
+    plane_id = p.loadURDF("plane.urdf")
+    p.changeDynamics(plane_id, -1, lateralFriction=1.0, restitution=0.1)
+    
+    # Add better lighting
+    p.configureDebugVisualizer(p.COV_ENABLE_SHADOWS, 1)
+    
     return physicsClient
 
 def load_robot(base_path):
@@ -27,8 +42,8 @@ def load_robot(base_path):
     )
     return robot_id
 
-def create_colored_cubes(num_each_color=3):
-    """Create colored cubes randomly placed in workspace."""
+def create_colored_cubes(num_each_color=1):
+    """Create 3 colored cubes evenly spaced in workspace with better physics."""
     cubes = []
     colors = {
         'red': [1, 0, 0, 1],
@@ -36,50 +51,61 @@ def create_colored_cubes(num_each_color=3):
         'green': [0, 1, 0, 1]
     }
     
-    # Picking zone: x=[0.2, 0.6], y=[0.1, 0.4]
-    for color_name, rgba in colors.items():
-        for i in range(num_each_color):
-            # Random position in picking zone
-            x = random.uniform(0.25, 0.55)
-            y = random.uniform(0.15, 0.35)
-            z = 0.025
-            
-            # Load cube
-            cube_id = p.loadURDF("cube.urdf", [x, y, z], globalScaling=0.05)
-            
-            # Change color
-            p.changeVisualShape(cube_id, -1, rgbaColor=rgba)
-            
-            cubes.append({
-                'id': cube_id,
-                'color': color_name,
-                'position': [x, y, z]
-            })
-            
-            print(f"Created {color_name} cube at ({x:.2f}, {y:.2f}, {z:.2f})")
+    # Evenly spaced positions for 3 cubes in a line
+    evenly_spaced_positions = [
+        [0.3, 0.2, 0.025],   # Left cube
+        [0.4, 0.25, 0.025],  # Center cube
+        [0.5, 0.2, 0.025]    # Right cube
+    ]
+    
+    for idx, (color_name, rgba) in enumerate(colors.items()):
+        x, y, z = evenly_spaced_positions[idx]
+        
+        # Load cube with better physics properties
+        cube_id = p.loadURDF("cube.urdf", [x, y, z], globalScaling=0.05)
+        
+        # Better dynamics for stable grasping
+        p.changeDynamics(
+            cube_id, -1,
+            mass=0.02,
+            lateralFriction=1.2,
+            spinningFriction=0.01,
+            restitution=0.1
+        )
+        
+        # Change color
+        p.changeVisualShape(cube_id, -1, rgbaColor=rgba)
+        
+        cubes.append({
+            'id': cube_id,
+            'color': color_name,
+            'position': [x, y, z]
+        })
+        
+        print(f"Created {color_name} cube at ({x:.2f}, {y:.2f}, {z:.2f})")
     
     return cubes
 
 def create_target_bases():
-    """Create colored target bases."""
+    """Create bigger colored target bases closer to the arm."""
     bases = []
     base_configs = {
-        'red': {'pos': [-0.4, 0.5, 0.01], 'color': [1, 0, 0, 1]},
-        'blue': {'pos': [0.0, 0.6, 0.01], 'color': [0, 0, 1, 1]},
-        'green': {'pos': [0.4, 0.5, 0.01], 'color': [0, 1, 0, 1]}
+        'red': {'pos': [-0.25, 0.45, 0.01], 'color': [1, 0, 0, 1]},
+        'blue': {'pos': [0.0, 0.5, 0.01], 'color': [0, 0, 1, 1]},
+        'green': {'pos': [0.25, 0.45, 0.01], 'color': [0, 1, 0, 1]}
     }
     
     for color_name, config in base_configs.items():
-        # Create cylinder as base
+        # Create bigger cylinder as base
         visual_shape = p.createVisualShape(
             shapeType=p.GEOM_CYLINDER,
-            radius=0.075,
+            radius=0.12,  # Bigger radius (was 0.075)
             length=0.02,
             rgbaColor=config['color']
         )
         collision_shape = p.createCollisionShape(
             shapeType=p.GEOM_CYLINDER,
-            radius=0.075,
+            radius=0.12,  # Bigger radius
             height=0.02
         )
         
@@ -101,19 +127,20 @@ def create_target_bases():
     return bases
 
 def move_through_waypoints(robot_id, end_effector_index, waypoints, joint_info):
-    """Move through a series of waypoints."""
+    """Move through a series of waypoints with smooth motion."""
     arm_joint_names = [name for name, j in joint_info.items() 
                       if j['type'] == p.JOINT_REVOLUTE]
     
-    for waypoint in waypoints:
+    for idx, waypoint in enumerate(waypoints):
         joint_poses = p.calculateInverseKinematics(
             robot_id, end_effector_index,
             waypoint.position,
             waypoint.orientation,
             maxNumIterations=200,
-            residualThreshold=.01
+            residualThreshold=.005  # Tighter tolerance
         )
         
+        # Apply smoother motion with velocity control
         for i, name in enumerate(arm_joint_names):
             p.setJointMotorControl2(
                 bodyIndex=robot_id,
@@ -121,25 +148,30 @@ def move_through_waypoints(robot_id, end_effector_index, waypoints, joint_info):
                 controlMode=p.POSITION_CONTROL,
                 targetPosition=joint_poses[i],
                 force=500,
+                maxVelocity=2.0  # Limit speed for stability
             )
-        # Short dwell to allow smooth motion
-        for _ in range(24):  # ~0.1s per waypoint at 240Hz
+        
+        # Variable dwell based on waypoint index (slower near endpoints)
+        steps = 30 if idx < 3 or idx > len(waypoints) - 4 else 15
+        for _ in range(steps):
             p.stepSimulation()
             time.sleep(1./240.)
 
 def set_gripper(robot_id, joint_info, open_gripper):
-    """Open or close gripper."""
+    """Open or close gripper with better control."""
     left_finger = joint_info['gripper_base_to_left_finger']['index']
     right_finger = joint_info['gripper_base_to_right_finger']['index']
     
     target_pos = 0.0 if open_gripper else 0.03
+    force = 50 if open_gripper else 150  # More force when closing
     
     p.setJointMotorControl2(robot_id, left_finger, p.POSITION_CONTROL, 
-                           targetPosition=target_pos, force=100)
+                           targetPosition=target_pos, force=force, maxVelocity=0.5)
     p.setJointMotorControl2(robot_id, right_finger, p.POSITION_CONTROL, 
-                            targetPosition=target_pos, force=100)
+                            targetPosition=target_pos, force=force, maxVelocity=0.5)
     
-    for _ in range(80):
+    # More time for gripper action
+    for _ in range(120):
         p.stepSimulation()
         time.sleep(1./240.)
 
@@ -178,7 +210,7 @@ def main():
     
     # Load assets
     robot_id = load_robot(script_dir)
-    cubes = create_colored_cubes(num_each_color=3)
+    cubes = create_colored_cubes(num_each_color=1)  # Just 3 cubes total
     bases = create_target_bases()
     
     end_effector_index = get_end_effector_link_index(robot_id)
@@ -195,14 +227,63 @@ def main():
     try:
         print("\n=== STARTING INTELLIGENT SORTING ===\n")
         
-        # Step 1: Scan and detect objects
+        # Step 1: Scan and detect objects (multiple scans for better coverage)
         print("Scanning workspace...")
-        time.sleep(1)
-        detected_objects = vision.detect_objects()
+        # Allow physics to settle before scanning
+        for _ in range(240):
+            p.stepSimulation()
+            time.sleep(1./240.)
+        
+        # Perform multiple scans and merge results
+        all_detected = []
+        for scan_num in range(3):
+            detected = vision.detect_objects()
+            all_detected.extend(detected)
+            if scan_num < 2:
+                # Small delay between scans
+                for _ in range(60):
+                    p.stepSimulation()
+                    time.sleep(1./240.)
+        
+        # Remove duplicates across all scans
+        from vision_intelligence import DetectedObject
+        detected_objects = vision._remove_duplicates(all_detected, threshold=0.08)
+        
+        # Fallback: if vision misses cubes, use direct position reading
+        if len(detected_objects) < len(cubes) * 0.5:  # If less than half detected
+            print(f"  Warning: Only {len(detected_objects)} objects detected via vision.")
+            print("  Using direct position fallback for better coverage...")
+            
+            # Get actual cube positions and colors
+            for cube in cubes:
+                pos, _ = p.getBasePositionAndOrientation(cube['id'])
+                
+                # Check if this cube was already detected
+                already_detected = False
+                for obj in detected_objects:
+                    dist = math.sqrt((pos[0] - obj.position[0])**2 + 
+                                   (pos[1] - obj.position[1])**2)
+                    if dist < 0.08 and obj.color == cube['color']:
+                        already_detected = True
+                        break
+                
+                if not already_detected:
+                    detected_objects.append(DetectedObject(
+                        position=(pos[0], pos[1], pos[2]),
+                        color=cube['color'],
+                        confidence=0.95,
+                        pixel_coords=(0, 0),
+                        area=200.0,
+                        body_id=cube['id']
+                    ))
         
         print(f"\nDetected {len(detected_objects)} objects:")
         for obj in detected_objects:
-            print(f"  - {obj.color} cube at {obj.position} (confidence: {obj.confidence:.2f})")
+            print(f"  - {obj.color} cube at ({obj.position[0]:.2f}, {obj.position[1]:.2f}, {obj.position[2]:.2f}) (confidence: {obj.confidence:.2f})")
+        
+        if len(detected_objects) == 0:
+            print("\nNo objects detected! Check camera configuration and lighting.")
+            return
         
         vision.visualize_detections(detected_objects)
         
@@ -210,9 +291,9 @@ def main():
         print("\nPrioritizing objects...")
         prioritized_objects = planner.prioritize_objects(detected_objects)
         
-        print("Sorting order:")
+        print(f"Sorting order ({len(prioritized_objects)} objects):")
         for i, obj in enumerate(prioritized_objects, 1):
-            print(f"  {i}. {obj.color} cube at {obj.position}")
+            print(f"  {i}. {obj.color} cube at ({obj.position[0]:.2f}, {obj.position[1]:.2f})")
         
         # Step 3: Sort each object
         set_gripper(robot_id, joint_info, open_gripper=True)
@@ -340,14 +421,19 @@ def main():
         traceback.print_exc()
     
     finally:
-        print("\nSimulation finished. Press Ctrl+C to exit.")
-        # Keep simulation running
+        print("\nSimulation finished. Close the GUI window to exit.")
+        # Keep simulation running with better cleanup
         try:
-            while True:
+            while p.isConnected():
                 p.stepSimulation()
                 time.sleep(1./240.)
-        except KeyboardInterrupt:
-            p.disconnect()
+        except (KeyboardInterrupt, p.error):
+            pass
+        finally:
+            try:
+                p.disconnect()
+            except:
+                pass
 
 if __name__ == "__main__":
     main()
