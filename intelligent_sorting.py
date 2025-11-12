@@ -3,9 +3,175 @@ import pybullet_data
 import time
 import math
 import os
-import random
+import numpy as np
 from vision_intelligence import VisionSystem, DetectedObject
-from path_planning import PathPlanner, Waypoint
+from path_planning import PathPlanner
+
+SIM_STEP = 1.0 / 240.0
+
+
+def wait_steps(steps):
+    for _ in range(steps):
+        p.stepSimulation()
+        time.sleep(SIM_STEP)
+
+
+def refresh_cube_states(cubes):
+    for cube in cubes:
+        try:
+            pos, _ = p.getBasePositionAndOrientation(cube['id'])
+        except p.error:
+            continue
+        cube['position'] = list(pos)
+
+
+def resolve_cube_id(obj, cubes):
+    cube_ids = {cube['id'] for cube in cubes}
+    hinted_id = getattr(obj, 'body_id', None)
+    if hinted_id in cube_ids:
+        return hinted_id
+
+    best_id = None
+    best_dist = float('inf')
+    for cube in cubes:
+        pos = cube.get('position')
+        if not pos:
+            continue
+        dist = math.dist(pos[:2], obj.position[:2])
+        if dist < best_dist:
+            best_dist = dist
+            best_id = cube['id']
+
+    if best_id is None or best_dist > 0.15:
+        return None
+    return best_id
+
+
+def get_finger_indices(joint_info):
+    return [
+        joint_info['gripper_base_to_left_finger']['index'],
+        joint_info['gripper_base_to_right_finger']['index'],
+    ]
+
+
+def has_firm_grasp(robot_id, finger_indices, cube_id, min_contacts=1):
+    if cube_id is None:
+        return False
+
+    contact_count = 0
+    for idx in finger_indices:
+        contact_count += len(p.getContactPoints(
+            bodyA=robot_id,
+            linkIndexA=idx,
+            bodyB=cube_id
+        ))
+
+    contact_count += len(p.getContactPoints(
+        bodyA=robot_id,
+        linkIndexA=-1,
+        bodyB=cube_id
+    ))
+
+    return contact_count >= min_contacts
+
+
+def attach_to_gripper(robot_id, end_effector_index, cube_id):
+    return p.createConstraint(
+        parentBodyUniqueId=robot_id,
+        parentLinkIndex=end_effector_index,
+        childBodyUniqueId=cube_id,
+        childLinkIndex=-1,
+        jointType=p.JOINT_FIXED,
+        jointAxis=[0, 0, 0],
+        parentFramePosition=[0, 0, 0.05],
+        childFramePosition=[0, 0, 0]
+    )
+
+
+def build_grasp_orientation(yaw):
+    # Combine a yaw about world Z with a fixed top-down pitch.
+    yaw_q = p.getQuaternionFromEuler([0.0, 0.0, yaw])
+    top_down_q = p.getQuaternionFromEuler([0.0, math.pi / 2.0, 0.0])
+    _, combined = p.multiplyTransforms([0, 0, 0], yaw_q, [0, 0, 0], top_down_q)
+    return combined
+
+
+def draw_gripper_vectors(robot_id, finger_indices, cube_pos=None, end_effector_index=None,
+                         length=0.08, life_time=0.8):
+    left_idx, right_idx = finger_indices
+    left_state = p.getLinkState(robot_id, left_idx, computeForwardKinematics=True)
+    right_state = p.getLinkState(robot_id, right_idx, computeForwardKinematics=True)
+
+    left_pos = np.array(left_state[4])
+    right_pos = np.array(right_state[4])
+    base_pos = None
+    axis = right_pos - left_pos
+    axis_norm = np.linalg.norm(axis)
+    if axis_norm < 1e-6:
+        axis_dir = np.array([1.0, 0.0, 0.0])
+    else:
+        axis_dir = axis / axis_norm
+
+    debug_ids = []
+    debug_ids.append(p.addUserDebugLine(left_pos.tolist(), (left_pos + axis_dir * length).tolist(), [1, 0.3, 0], 2, life_time))
+    debug_ids.append(p.addUserDebugLine(right_pos.tolist(), (right_pos - axis_dir * length).tolist(), [1, 0.3, 0], 2, life_time))
+
+    mid = (left_pos + right_pos) * 0.5
+    debug_ids.append(p.addUserDebugLine(mid.tolist(), (mid + axis_dir * length).tolist(), [0, 0.8, 1], 2, life_time))
+
+    if cube_pos is not None:
+        cube_np = np.array(cube_pos, dtype=float)
+        if end_effector_index is not None:
+            ee_state = p.getLinkState(robot_id, end_effector_index, computeForwardKinematics=True)
+            base_pos = np.array(ee_state[4])
+            debug_ids.append(p.addUserDebugLine(base_pos.tolist(), cube_np.tolist(), [0, 1, 0], 1.5, life_time))
+        debug_ids.append(p.addUserDebugLine(left_pos.tolist(), cube_np.tolist(), [1, 0, 0], 1.5, life_time))
+        debug_ids.append(p.addUserDebugLine(right_pos.tolist(), cube_np.tolist(), [0, 0, 1], 1.5, life_time))
+
+    return debug_ids, left_pos, right_pos, base_pos
+
+
+def clear_debug_items(debug_ids):
+    for debug_id in debug_ids:
+        try:
+            p.removeUserDebugItem(debug_id)
+        except p.error:
+            pass
+
+
+def analyze_grip_alignment(left_pos, right_pos, cube_pos, margin=0.005, radial_tol=0.012):
+    left = np.array(left_pos, dtype=float)
+    right = np.array(right_pos, dtype=float)
+    cube = np.array(cube_pos, dtype=float)
+    axis = right - left
+    axis_len = np.linalg.norm(axis)
+    if axis_len < 1e-6:
+        return False, np.array([1.0, 0.0, 0.0]), 0.0, float('inf'), axis_len, 0.0, 0.0
+
+    axis_dir = axis / axis_len
+    mid = (left + right) * 0.5
+    rel = cube - mid
+    along = float(np.dot(rel, axis_dir))
+    radial_vec = rel - along * axis_dir
+    radial_dist = float(np.linalg.norm(radial_vec))
+
+    inside = abs(along) <= (axis_len * 0.5 - margin) and radial_dist <= radial_tol
+
+    forward_dir = np.cross(axis_dir, np.array([0.0, 0.0, 1.0]))
+    forward_xy = forward_dir[:2]
+    forward_norm = np.linalg.norm(forward_xy)
+    cube_xy = (cube - mid)[:2]
+    cube_norm = np.linalg.norm(cube_xy)
+    if forward_norm < 1e-6 or cube_norm < 1e-6:
+        facing_dot = 1.0
+        facing_cross = 0.0
+    else:
+        forward_xy = forward_xy / forward_norm
+        cube_xy = cube_xy / cube_norm
+        facing_dot = float(np.clip(np.dot(forward_xy, cube_xy), -1.0, 1.0))
+        facing_cross = float(forward_xy[0] * cube_xy[1] - forward_xy[1] * cube_xy[0])
+
+    return inside, axis_dir, along, radial_dist, axis_len, facing_dot, facing_cross
 
 def setup_simulation():
     """Sets up the PyBullet simulation environment with better physics."""
@@ -60,28 +226,28 @@ def create_colored_cubes(num_each_color=1):
     
     for idx, (color_name, rgba) in enumerate(colors.items()):
         x, y, z = evenly_spaced_positions[idx]
-        
+
         # Load cube with better physics properties
-        cube_id = p.loadURDF("cube.urdf", [x, y, z], globalScaling=0.05)
-        
+        cube_id = p.loadURDF("cube.urdf", [x, y, z], globalScaling=0.055)
+
         # Better dynamics for stable grasping
         p.changeDynamics(
             cube_id, -1,
-            mass=0.02,
-            lateralFriction=1.2,
-            spinningFriction=0.01,
+            mass=0.018,
+            lateralFriction=1.4,
+            spinningFriction=0.02,
             restitution=0.1
         )
-        
+
         # Change color
         p.changeVisualShape(cube_id, -1, rgbaColor=rgba)
-        
+
         cubes.append({
             'id': cube_id,
             'color': color_name,
             'position': [x, y, z]
         })
-        
+
         print(f"Created {color_name} cube at ({x:.2f}, {y:.2f}, {z:.2f})")
     
     return cubes
@@ -128,34 +294,44 @@ def create_target_bases():
 
 def move_through_waypoints(robot_id, end_effector_index, waypoints, joint_info):
     """Move through a series of waypoints with smooth motion."""
-    arm_joint_names = [name for name, j in joint_info.items() 
-                      if j['type'] == p.JOINT_REVOLUTE]
+    arm_joint_names = sorted([
+        name for name, j in joint_info.items()
+        if j['type'] == p.JOINT_REVOLUTE
+    ], key=lambda n: joint_info[n]['index'])
+
+    num_joints = p.getNumJoints(robot_id)
+    joint_damping = [0.01] * num_joints
     
     for idx, waypoint in enumerate(waypoints):
+        current_joint_states = [
+            p.getJointState(robot_id, joint_info[name]['index'])[0]
+            for name in arm_joint_names
+        ]
         joint_poses = p.calculateInverseKinematics(
             robot_id, end_effector_index,
             waypoint.position,
             waypoint.orientation,
+            jointDamping=joint_damping,
+            restPoses=current_joint_states,
             maxNumIterations=200,
             residualThreshold=.005  # Tighter tolerance
         )
         
         # Apply smoother motion with velocity control
-        for i, name in enumerate(arm_joint_names):
+        for name in arm_joint_names:
+            target_index = joint_info[name]['index']
             p.setJointMotorControl2(
                 bodyIndex=robot_id,
-                jointIndex=joint_info[name]['index'],
+                jointIndex=target_index,
                 controlMode=p.POSITION_CONTROL,
-                targetPosition=joint_poses[i],
+                targetPosition=joint_poses[target_index],
                 force=500,
                 maxVelocity=2.0  # Limit speed for stability
             )
         
         # Variable dwell based on waypoint index (slower near endpoints)
         steps = 30 if idx < 3 or idx > len(waypoints) - 4 else 15
-        for _ in range(steps):
-            p.stepSimulation()
-            time.sleep(1./240.)
+        wait_steps(steps)
 
 def set_gripper(robot_id, joint_info, open_gripper):
     """Open or close gripper with better control."""
@@ -171,9 +347,7 @@ def set_gripper(robot_id, joint_info, open_gripper):
                             targetPosition=target_pos, force=force, maxVelocity=0.5)
     
     # More time for gripper action
-    for _ in range(120):
-        p.stepSimulation()
-        time.sleep(1./240.)
+    wait_steps(120)
 
 def get_joint_info(robot_id):
     """Get joint information."""
@@ -197,6 +371,157 @@ def get_end_effector_link_index(robot_id):
         if info[12].decode('utf-8') == 'gripper_base_link':
             return i
     return -1
+
+
+def sort_single_object(robot_id, joint_info, planner, vision, obj, cubes, base_ids, end_effector_index):
+    refresh_cube_states(cubes)
+    target_cube_id = resolve_cube_id(obj, cubes)
+
+    if target_cube_id is None:
+        print("  ! Could not match detection to a cube; skipping.")
+        planner.register_obstacles([c['id'] for c in cubes] + base_ids)
+        return False
+
+    finger_indices = get_finger_indices(joint_info)
+    hover_pad = 0.16
+    constraint_id = None
+
+    # Deterministic offsets help recover from pose estimation errors without randomness
+    attempt_offsets = [(0.0, 0.0)]
+    offset_radius = 0.015
+    for shift_idx in range(5):
+        angle = (2 * math.pi / 3.0) * shift_idx
+        attempt_offsets.append((offset_radius * math.cos(angle), offset_radius * math.sin(angle)))
+
+    for attempt, (dx, dy) in enumerate(attempt_offsets, start=1):
+        refresh_cube_states(cubes)
+        cube_entry = next((c for c in cubes if c['id'] == target_cube_id), None)
+        if cube_entry is None:
+            print("  ! Cube no longer available in scene.")
+            planner.register_obstacles([c['id'] for c in cubes] + base_ids)
+            return False
+
+        cube_pos, _ = p.getBasePositionAndOrientation(target_cube_id)
+        cube_entry['position'] = list(cube_pos)
+        grasp_height = cube_pos[2] + 0.0008
+        approach_top = (cube_pos[0] + dx, cube_pos[1] + dy, cube_pos[2] + hover_pad)
+        grasp_pos = (cube_pos[0], cube_pos[1], grasp_height)
+
+        base_yaw = planner.calculate_optimal_grasp_angle(cube_pos)
+        target_orn = build_grasp_orientation(base_yaw)
+
+        planner.register_obstacles([
+            c['id'] for c in cubes if c['id'] != target_cube_id
+        ] + base_ids)
+
+        ee_state = p.getLinkState(robot_id, end_effector_index)
+        approach_path = planner.plan_path(ee_state[0], approach_top, target_orn)
+        move_through_waypoints(robot_id, end_effector_index, approach_path, joint_info)
+
+        descent_path = planner.plan_path(approach_top, grasp_pos, target_orn, waypoint_density=4)
+        move_through_waypoints(robot_id, end_effector_index, descent_path, joint_info)
+
+        cube_pos_current, _ = p.getBasePositionAndOrientation(target_cube_id)
+        debug_ids, left_pos, right_pos, base_pos = draw_gripper_vectors(
+            robot_id, finger_indices, cube_pos_current, end_effector_index)
+        clear_debug_items(debug_ids)
+
+        cube_pos = cube_pos_current
+
+        deep_z = max(planner.table_height + 0.0008, cube_pos[2] - 0.0025)
+        if deep_z < grasp_pos[2] - 1e-4:
+            deep_pos = (cube_pos[0], cube_pos[1], deep_z)
+            deep_path = planner.plan_path(grasp_pos, deep_pos, target_orn, waypoint_density=2)
+            move_through_waypoints(robot_id, end_effector_index, deep_path, joint_info)
+            grasp_pos = deep_pos
+
+        wait_steps(30)
+
+        print(f"  Grasp attempt {attempt}...")
+        set_gripper(robot_id, joint_info, open_gripper=False)
+        wait_steps(60)
+
+        if not has_firm_grasp(robot_id, finger_indices, target_cube_id):
+            settle_height = max(cube_pos[2] + 0.0005, grasp_pos[2] - 0.008)
+            if settle_height < grasp_pos[2] - 1e-3:
+                settle_pos = (grasp_pos[0], grasp_pos[1], settle_height)
+                settle_path = planner.plan_path(grasp_pos, settle_pos, target_orn, waypoint_density=2)
+                move_through_waypoints(robot_id, end_effector_index, settle_path, joint_info)
+                wait_steps(45)
+
+        if not has_firm_grasp(robot_id, finger_indices, target_cube_id):
+            print("    ! Poor contact detected; retrying with offset.")
+            set_gripper(robot_id, joint_info, open_gripper=True)
+            retreat_path = planner.plan_path(grasp_pos, approach_top, target_orn, waypoint_density=2)
+            move_through_waypoints(robot_id, end_effector_index, retreat_path, joint_info)
+            continue
+
+        constraint_id = attach_to_gripper(robot_id, end_effector_index, target_cube_id)
+
+        lift_target = (cube_pos[0], cube_pos[1], cube_pos[2] + hover_pad)
+        lift_path = planner.plan_path(grasp_pos, lift_target, target_orn, waypoint_density=3)
+        move_through_waypoints(robot_id, end_effector_index, lift_path, joint_info)
+        wait_steps(45)
+
+        cube_pos_after, _ = p.getBasePositionAndOrientation(target_cube_id)
+        if cube_pos_after[2] < cube_pos[2] + 0.02:
+            print("    ! Object slipped while lifting; retrying.")
+            p.removeConstraint(constraint_id)
+            constraint_id = None
+            set_gripper(robot_id, joint_info, open_gripper=True)
+            wait_steps(30)
+            ee_state_retry = p.getLinkState(robot_id, end_effector_index)
+            reset_path = planner.plan_path(ee_state_retry[0], approach_top, target_orn, waypoint_density=3)
+            move_through_waypoints(robot_id, end_effector_index, reset_path, joint_info)
+            continue
+
+        break
+    else:
+        set_gripper(robot_id, joint_info, open_gripper=True)
+        planner.register_obstacles([c['id'] for c in cubes] + base_ids)
+        return False
+
+    if constraint_id is None:
+        set_gripper(robot_id, joint_info, open_gripper=True)
+        planner.register_obstacles([c['id'] for c in cubes] + base_ids)
+        return False
+
+    target_base_pos = vision.get_base_location(obj.color)
+    above_base = (target_base_pos[0], target_base_pos[1], target_base_pos[2] + hover_pad - 0.03)
+
+    ee_state = p.getLinkState(robot_id, end_effector_index)
+    transport_path = planner.plan_path(ee_state[0], above_base, target_orn)
+    move_through_waypoints(robot_id, end_effector_index, transport_path, joint_info)
+
+    place_pos = (target_base_pos[0], target_base_pos[1], target_base_pos[2] + 0.03)
+    place_path = planner.plan_path(above_base, place_pos, target_orn, waypoint_density=4)
+    move_through_waypoints(robot_id, end_effector_index, place_path, joint_info)
+
+    print("  Placing cube...")
+    p.removeConstraint(constraint_id)
+    set_gripper(robot_id, joint_info, open_gripper=True)
+    wait_steps(90)
+
+    retreat_path = planner.plan_path(place_pos, above_base, target_orn, waypoint_density=3)
+    move_through_waypoints(robot_id, end_effector_index, retreat_path, joint_info)
+
+    refresh_cube_states(cubes)
+    placed_entry = next((c for c in cubes if c['id'] == target_cube_id), None)
+    if placed_entry is None:
+        cube_pos_final, _ = p.getBasePositionAndOrientation(target_cube_id)
+    else:
+        cube_pos_final = placed_entry['position']
+
+    dist_to_base = math.dist(cube_pos_final[:2], target_base_pos[:2])
+    if dist_to_base > 0.12:
+        print(f"  ! Cube landed {dist_to_base:.2f}m away from base center.")
+        planner.register_obstacles([c['id'] for c in cubes] + base_ids)
+        return False
+
+    cubes[:] = [c for c in cubes if c['id'] != target_cube_id]
+    planner.register_obstacles([c['id'] for c in cubes] + base_ids)
+    print("  ✓ Placement verified.")
+    return True
 
 def main():
     """Main intelligent sorting simulation."""
@@ -297,111 +622,28 @@ def main():
         
         # Step 3: Sort each object
         set_gripper(robot_id, joint_info, open_gripper=True)
-        
+
         successful_sorts = 0
         failed_sorts = 0
-        
+
         for i, obj in enumerate(prioritized_objects):
             print(f"\n--- Sorting object {i+1}/{len(prioritized_objects)}: {obj.color} cube ---")
-            
-            # Get current end effector position
-            ee_state = p.getLinkState(robot_id, end_effector_index)
-            current_pos = ee_state[0]
-            
-            # Calculate optimal grasp angle
-            grasp_angle = planner.calculate_optimal_grasp_angle(obj.position)
-            target_orn = p.getQuaternionFromEuler([0, math.pi / 2, grasp_angle])
-            
-            # Strictly top-down approach: go directly above object, then descend
-            above_z = obj.position[2] + 0.18
-            above_obj = (obj.position[0], obj.position[1], above_z)
-            
-            # Update obstacles (all cubes + bases). We'll allow minor inflation by planner.
-            obstacle_ids = [c['id'] for c in cubes] + base_ids
-            planner.register_obstacles(obstacle_ids)
-            
-            # Approach
-            print("  Planning approach path...")
-            # Move directly to above-object waypoint
-            approach_path = planner.plan_path(current_pos, above_obj, target_orn)
-            print(f"  Moving through {len(approach_path)} waypoints...")
-            move_through_waypoints(robot_id, end_effector_index, approach_path, joint_info)
-            
-            # Descend to grasp
-            print("  Descending to grasp...")
-            grasp_pos = (obj.position[0], obj.position[1], obj.position[2] + 0.03)
-            grasp_path = planner.plan_path(above_obj, grasp_pos, target_orn, waypoint_density=3)
-            move_through_waypoints(robot_id, end_effector_index, grasp_path, joint_info)
-            
-            # Grasp
-            print("  Grasping...")
-            set_gripper(robot_id, joint_info, open_gripper=False)
-            
-            # Use vision-provided body id if available; otherwise nearest cube fallback
-            target_cube_id = getattr(obj, 'body_id', None)
-            if target_cube_id is None or target_cube_id not in [c['id'] for c in cubes]:
-                target_cube_id = None
-                min_d = float('inf')
-                for c in cubes:
-                    pos, _ = p.getBasePositionAndOrientation(c['id'])
-                    d = math.dist(pos[:2], obj.position[:2])
-                    if d < min_d:
-                        min_d = d
-                        target_cube_id = c['id']
-                if target_cube_id is None or min_d > 0.10:
-                    print("  ! Warning: no cube found sufficiently close to grasp point; skipping.")
-                    failed_sorts += 1
-                    continue
-
-            # Create constraint to hold object (attach slightly below the gripper base)
-            constraint_id = p.createConstraint(
-                parentBodyUniqueId=robot_id,
-                parentLinkIndex=end_effector_index,
-                childBodyUniqueId=target_cube_id,
-                childLinkIndex=-1,
-                jointType=p.JOINT_FIXED,
-                jointAxis=[0, 0, 0],
-                parentFramePosition=[0, 0, 0.08],
-                childFramePosition=[0, 0, 0]
+            success = sort_single_object(
+                robot_id=robot_id,
+                joint_info=joint_info,
+                planner=planner,
+                vision=vision,
+                obj=obj,
+                cubes=cubes,
+                base_ids=base_ids,
+                end_effector_index=end_effector_index
             )
-            
-            # Lift
-            print("  Lifting...")
-            lift_path = planner.plan_path(grasp_pos, above_obj, target_orn, waypoint_density=3)
-            move_through_waypoints(robot_id, end_effector_index, lift_path, joint_info)
-            
-            # Move to target base
-            target_base_pos = vision.get_base_location(obj.color)
-            above_base = (target_base_pos[0], target_base_pos[1], target_base_pos[2] + 0.15)
-            
-            print(f"  Moving to {obj.color} base...")
-            ee_state = p.getLinkState(robot_id, end_effector_index)
-            transport_path = planner.plan_path(ee_state[0], above_base, target_orn)
-            move_through_waypoints(robot_id, end_effector_index, transport_path, joint_info)
-            
-            # Place
-            print("  Placing...")
-            place_pos = (target_base_pos[0], target_base_pos[1], target_base_pos[2] + 0.08)
-            place_path = planner.plan_path(above_base, place_pos, target_orn, waypoint_density=3)
-            move_through_waypoints(robot_id, end_effector_index, place_path, joint_info)
-            
-            # Release
-            print("  Releasing...")
-            p.removeConstraint(constraint_id)
-            set_gripper(robot_id, joint_info, open_gripper=True)
-
-            # Remove picked cube from active set and obstacles
-            cubes = [c for c in cubes if c['id'] != target_cube_id]
-            obstacle_ids = [c['id'] for c in cubes] + base_ids
-            planner.register_obstacles(obstacle_ids)
-            
-            successful_sorts += 1
-            print(f"  ✓ Successfully sorted {obj.color} cube")
-            
-            # Brief pause
-            for _ in range(60):
-                p.stepSimulation()
-                time.sleep(1./240.)
+            if success:
+                successful_sorts += 1
+            else:
+                failed_sorts += 1
+                set_gripper(robot_id, joint_info, open_gripper=True)
+            wait_steps(60)
         
         # Return home
         print("\nReturning to home position...")

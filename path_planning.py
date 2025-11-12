@@ -139,12 +139,20 @@ class PathPlanner:
                 continue
             obs_xy.append(np.array(pos[:2]))
 
+        eff_state = p.getLinkState(self.robot_id, self.ee_index, computeForwardKinematics=True)
+        eff_pos = np.array(eff_state[4][:2])
+
+        base_vec = target_xy - eff_pos
+        base_norm = np.linalg.norm(base_vec)
+        if base_norm < 1e-6:
+            base_vec = np.array([1.0, 0.0])
+            base_norm = 1.0
+
+        base_dir = base_vec / base_norm
+        base_yaw = float(math.atan2(base_dir[1], base_dir[0]))
+
         if not obs_xy:
-            # Default yaw points from base to target
-            yaw_vec = target_xy - np.array([0.0, 0.0])
-            if np.linalg.norm(yaw_vec) < 1e-6:
-                return 0.0
-            return float(math.atan2(yaw_vec[1], yaw_vec[0]))
+            return base_yaw
 
         # Compute a repulsive vector from nearby obstacles
         repulse = np.zeros(2)
@@ -154,14 +162,14 @@ class PathPlanner:
             if r2 < (0.25 ** 2):  # consider neighbors within 25 cm
                 repulse += v / (r2 ** 0.5)  # Smoother repulsion
 
-        if np.linalg.norm(repulse) < 1e-6:
-            # Default yaw points from base to target
-            yaw_vec = target_xy - np.array([0.0, 0.0])
-        else:
-            yaw_vec = repulse
+        perp_dir = np.array([-base_dir[1], base_dir[0]])
+        lateral_bias = float(np.dot(repulse, perp_dir))
 
-        yaw = float(math.atan2(yaw_vec[1], yaw_vec[0]))
-        return yaw
+        bias_gain = 0.2
+        max_bias = math.radians(20.0)
+        delta_yaw = max(-max_bias, min(max_bias, bias_gain * lateral_bias))
+
+        return base_yaw + delta_yaw
 
     # --------------------------- Path Generation --------------------------
     def plan_path(self,
