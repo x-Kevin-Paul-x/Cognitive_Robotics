@@ -5,42 +5,62 @@ import math
 from PIL import Image
 import os
 import numpy as np
+import logging
+
+# Import configuration
+import config
+
+# Set up logging
+logging.basicConfig(
+    level=getattr(logging, config.LOG_LEVEL),
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
 
 def setup_simulation():
     """Sets up the PyBullet simulation environment with improved physics."""
+    logger.info("Setting up simulation environment...")
     physicsClient = p.connect(p.GUI)
     p.setAdditionalSearchPath(pybullet_data.getDataPath())
-    p.setGravity(0, 0, -9.81)
+    p.setGravity(0, 0, config.GRAVITY)
     
-    # Better physics parameters
+    # Better physics parameters from config
     p.setPhysicsEngineParameter(
-        fixedTimeStep=1./240.,
-        numSolverIterations=150,
+        fixedTimeStep=config.SIM_TIMESTEP,
+        numSolverIterations=config.SOLVER_ITERATIONS,
         enableConeFriction=True
     )
     
     # Load plane with better friction
     plane_id = p.loadURDF("plane.urdf")
-    p.changeDynamics(plane_id, -1, lateralFriction=1.0)
+    p.changeDynamics(plane_id, -1, 
+                    lateralFriction=config.GROUND_LATERAL_FRICTION,
+                    restitution=config.GROUND_RESTITUTION)
     
+    # Enable shadows for better visuals
+    p.configureDebugVisualizer(p.COV_ENABLE_SHADOWS, 1)
+    
+    logger.info("Simulation environment ready")
     return physicsClient
 
 def load_assets(base_path):
     """Loads the robot arm and the object to be picked with better physics."""
-    arm_start_pos = [0, 0, 0]
-    arm_start_orientation = p.getQuaternionFromEuler([0, 0, 0])
+    logger.info("Loading robot and object...")
+    arm_start_pos = config.ARM_START_POS
+    arm_start_orientation = p.getQuaternionFromEuler(config.ARM_START_ORIENTATION)
     robot_id = p.loadURDF(os.path.join(base_path, "arm.urdf"), arm_start_pos, arm_start_orientation, useFixedBase=1)
 
     object_start_pos = [0.4, 0.2, 0.025]
-    object_id = p.loadURDF("cube.urdf", object_start_pos, globalScaling=0.05)
+    object_id = p.loadURDF("cube.urdf", object_start_pos, globalScaling=config.CUBE_SCALE)
     
-    # Improve object physics
+    # Improve object physics using config values
     p.changeDynamics(object_id, -1, 
-                    mass=0.02,
-                    lateralFriction=1.2,
-                    spinningFriction=0.01,
-                    restitution=0.1)
+                    mass=config.CUBE_MASS,
+                    lateralFriction=config.CUBE_LATERAL_FRICTION,
+                    spinningFriction=config.CUBE_SPINNING_FRICTION,
+                    restitution=config.CUBE_RESTITUTION)
 
+    logger.info(f"Loaded robot (id={robot_id}) and object (id={object_id})")
     return robot_id, object_id
 
 def get_joint_info(robot_id):
@@ -84,13 +104,14 @@ def move_to(robot_id, end_effector_index, target_pos, target_orn=None):
             jointIndex=all_joints[name]['index'],
             controlMode=p.POSITION_CONTROL,
             targetPosition=joint_poses[i],
-            force=500,
-            maxVelocity=2.0  # Limit speed for stability
+            force=config.JOINT_FORCE,
+            maxVelocity=config.JOINT_MAX_VELOCITY
         )
 
-    for _ in range(240):
+    # Run simulation for smooth motion
+    for _ in range(config.PHYSICS_SETTLE_STEPS):
         p.stepSimulation()
-        time.sleep(1./240.)
+        time.sleep(config.SIM_TIMESTEP)
 
 def set_gripper(robot_id, open_gripper):
     """Opens or closes the gripper with better force control."""
@@ -98,17 +119,19 @@ def set_gripper(robot_id, open_gripper):
     left_finger_joint_index = all_joints['gripper_base_to_left_finger']['index']
     right_finger_joint_index = all_joints['gripper_base_to_right_finger']['index']
 
-    target_pos = 0.0 if open_gripper else 0.03
-    force = 50 if open_gripper else 150  # More force when grasping
+    target_pos = config.GRIPPER_OPEN_POS if open_gripper else config.GRIPPER_CLOSE_POS
+    force = config.GRIPPER_OPEN_FORCE if open_gripper else config.GRIPPER_CLOSE_FORCE
 
     p.setJointMotorControl2(robot_id, left_finger_joint_index, p.POSITION_CONTROL, 
-                           targetPosition=target_pos, force=force, maxVelocity=0.5)
+                           targetPosition=target_pos, force=force, 
+                           maxVelocity=config.GRIPPER_MAX_VELOCITY)
     p.setJointMotorControl2(robot_id, right_finger_joint_index, p.POSITION_CONTROL, 
-                           targetPosition=target_pos, force=force, maxVelocity=0.5)
+                            targetPosition=target_pos, force=force, 
+                            maxVelocity=config.GRIPPER_MAX_VELOCITY)
 
-    for _ in range(120):
+    for _ in range(config.GRIPPER_SETTLE_STEPS):
         p.stepSimulation()
-        time.sleep(1./240.)
+        time.sleep(config.SIM_TIMESTEP)
 
 def capture_screenshot(filename, width=1280, height=720):
     view_matrix = p.computeViewMatrixFromYawPitchRoll(

@@ -3,6 +3,13 @@ import numpy as np
 import pybullet as p
 from typing import List, Tuple, Dict, Optional
 from dataclasses import dataclass
+import logging
+
+# Import configuration
+import config
+
+# Set up logging
+logger = logging.getLogger(__name__)
 
 @dataclass
 class DetectedObject:
@@ -17,70 +24,71 @@ class DetectedObject:
 class VisionSystem:
     """Computer vision system for object detection and classification."""
     
-    # Color ranges in HSV - expanded and more robust
+    # Color ranges in HSV - use from config
     COLOR_RANGES = {
-        'red': [
-            (np.array([0, 70, 70]), np.array([10, 255, 255])),
-            (np.array([170, 70, 70]), np.array([180, 255, 255]))  # Red wraps around
-        ],
-        'blue': [
-            (np.array([90, 70, 70]), np.array([130, 255, 255]))
-        ],
-        'green': [
-            (np.array([35, 70, 70]), np.array([85, 255, 255]))
-        ]
+        color: [(np.array(lower), np.array(upper)) for lower, upper in ranges]
+        for color, ranges in config.COLOR_RANGES.items()
     }
     
-    # Base locations for each color (updated to match new positions)
-    BASE_LOCATIONS = {
-        'red': [-0.25, 0.45, 0.02],
-        'blue': [0.0, 0.5, 0.02],
-        'green': [0.25, 0.45, 0.02]
-    }
+    # Base locations for each color (from config)
+    BASE_LOCATIONS = config.BASE_LOCATIONS
     
-    def __init__(self, width=640, height=480):
-        self.width = width
-        self.height = height
-        self.camera_setup = self._configure_camera()
+    def __init__(self, width=None, height=None):
+        self.width = width or config.CAMERA_WIDTH
+        self.height = height or config.CAMERA_HEIGHT
+        # Primary (top-ish) and alternate (lower / side) views
+        self.camera_setup_primary = self._configure_camera(**config.PRIMARY_CAMERA)
+        self.camera_setup_alt = self._configure_camera(**config.ALT_CAMERA)
         
-    def _configure_camera(self):
-        """Configure camera parameters for optimal viewing."""
-        # Better camera position to see the picking zone clearly
+    def _configure_camera(self, yaw: float = 0.0, pitch: float = -60.0, distance: float = 0.8, target: Optional[List[float]] = None):
+        """Configure camera parameters for optimal viewing.
+
+        Parameters are configurable so we can capture multiple viewpoints for better detection.
+        """
+        if target is None:
+            target = [0.4, 0.25, 0.0]
+
         view_matrix = p.computeViewMatrixFromYawPitchRoll(
-            cameraTargetPosition=[0.4, 0.25, 0.0],  # Center on picking zone
-            distance=0.8,  # Closer for better detail
-            yaw=0,  # Look straight down
-            pitch=-60,  # Steeper angle
+            cameraTargetPosition=target,
+            distance=distance,
+            yaw=yaw,
+            pitch=pitch,
             roll=0,
             upAxisIndex=2
         )
         proj_matrix = p.computeProjectionMatrixFOV(
-            fov=70,  # Wider field of view
+            fov=config.CAMERA_FOV,
             aspect=float(self.width) / self.height,
-            nearVal=0.1,
-            farVal=100.0
+            nearVal=config.CAMERA_NEAR,
+            farVal=config.CAMERA_FAR
         )
         return (view_matrix, proj_matrix)
     
-    def capture_workspace(self):
-        """Capture RGB, depth, and segmentation images from camera."""
-        view_matrix, proj_matrix = self.camera_setup
-        
+    def capture_workspace(self, view: str = 'primary'):
+        """Capture RGB, depth, and segmentation images from camera.
+
+        view: 'primary' or 'alt'
+        """
+        if view == 'alt':
+            view_matrix, proj_matrix = self.camera_setup_alt
+        else:
+            view_matrix, proj_matrix = self.camera_setup_primary
+
         (_, _, rgb, depth, seg) = p.getCameraImage(
             self.width, self.height,
             view_matrix, proj_matrix,
             renderer=p.ER_BULLET_HARDWARE_OPENGL
         )
-        
+
         rgb_array = np.array(rgb, dtype=np.uint8).reshape((self.height, self.width, 4))
         depth_array = np.array(depth, dtype=np.float32).reshape((self.height, self.width))
         seg_array = np.array(seg, dtype=np.int32).reshape((self.height, self.width))
-        
-        return rgb_array, depth_array, seg_array
+
+        return rgb_array, depth_array, seg_array, (view_matrix, proj_matrix)
     
     def detect_objects(self) -> List[DetectedObject]:
         """Detect and classify all colored cubes in workspace."""
-        rgb_array, depth_array, seg_array = self.capture_workspace()
+        rgb_array, depth_array, seg_array, viewproj = self.capture_workspace('primary')
         detected_objects = []
         
         # Convert to HSV for color detection
@@ -127,7 +135,7 @@ class VisionSystem:
                 cy = int(M["m01"] / M["m00"])
                 
                 # Convert pixel coordinates to 3D world position
-                world_pos = self._pixel_to_world(cx, cy, depth_array)
+                world_pos = self._pixel_to_world(cx, cy, depth_array, viewproj)
                 # Read body id from segmentation buffer at this pixel (if available)
                 seg_val = int(seg_array[cy, cx])
                 body_id = seg_val if seg_val >= 0 else None
@@ -150,9 +158,10 @@ class VisionSystem:
         # Remove duplicates (same object detected multiple times)
         detected_objects = self._remove_duplicates(detected_objects)
         
-        # Filter out objects outside reasonable workspace
+        # Filter out objects outside reasonable workspace (using config bounds)
         detected_objects = [obj for obj in detected_objects 
-                          if 0.15 < obj.position[0] < 0.65 and 0.05 < obj.position[1] < 0.45]
+                          if config.WORKSPACE_X_MIN < obj.position[0] < config.WORKSPACE_X_MAX 
+                          and config.WORKSPACE_Y_MIN < obj.position[1] < config.WORKSPACE_Y_MAX]
         
         return detected_objects
     
@@ -177,18 +186,22 @@ class VisionSystem:
         mask[condition] = 255
         return mask
     
-    def _pixel_to_world(self, px: int, py: int, depth_array: np.ndarray) -> Tuple[float, float, float]:
+    def _pixel_to_world(self, px: int, py: int, depth_array: np.ndarray, viewproj: Optional[Tuple[object, object]] = None) -> Tuple[float, float, float]:
         """Convert pixel coordinates to 3D world coordinates."""
         # Get depth value
         depth = depth_array[py, px]
         
         # PyBullet depth is in range [0, 1], need to convert to actual distance
-        far = 100.0
-        near = 0.1
+        far = config.CAMERA_FAR
+        near = config.CAMERA_NEAR  # Fixed: now matches camera configuration
         depth_meters = far * near / (far - (far - near) * depth)
         
         # Get camera parameters
-        view_matrix, proj_matrix = self.camera_setup
+        if viewproj is None:
+            view_matrix, proj_matrix = self.camera_setup_primary
+        else:
+            view_matrix, proj_matrix = viewproj
+
         view_matrix_np = np.array(view_matrix).reshape(4, 4).T
         proj_matrix_np = np.array(proj_matrix).reshape(4, 4).T
         
@@ -206,9 +219,11 @@ class VisionSystem:
         eye_coords = eye_coords / eye_coords[3]
         
         world_coords = view_inv @ eye_coords
-        
-        # Adjust Z to be on surface (cubes are ~0.025m tall, center at half)
-        return (world_coords[0], world_coords[1], 0.025)
+        # Homogeneous to 3D
+        if world_coords[3] != 0:
+            world_coords = world_coords / world_coords[3]
+
+        return (float(world_coords[0]), float(world_coords[1]), float(world_coords[2]))
     
     def _remove_duplicates(self, objects: List[DetectedObject], threshold=0.08) -> List[DetectedObject]:
         """Remove duplicate detections of the same object."""
@@ -239,7 +254,7 @@ class VisionSystem:
     
     def visualize_detections(self, objects: List[DetectedObject], save_path="screenshots/detections.png"):
         """Visualize detected objects on camera image."""
-        rgb_array, _, _ = self.capture_workspace()
+        rgb_array, _, _, _ = self.capture_workspace('primary')
         img = rgb_array[:, :, :3].copy()
         
         for obj in objects:

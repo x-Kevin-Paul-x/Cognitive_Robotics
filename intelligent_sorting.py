@@ -3,11 +3,24 @@ import pybullet_data
 import time
 import math
 import os
+import random
 import numpy as np
+import logging
 from vision_intelligence import VisionSystem, DetectedObject
 from path_planning import PathPlanner
 
-SIM_STEP = 1.0 / 240.0
+# Import configuration
+import config
+
+# Set up logging
+logging.basicConfig(
+    level=getattr(logging, config.LOG_LEVEL),
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+# Use config for simulation step
+SIM_STEP = config.SIM_TIMESTEP
 
 
 def wait_steps(steps):
@@ -175,68 +188,70 @@ def analyze_grip_alignment(left_pos, right_pos, cube_pos, margin=0.005, radial_t
 
 def setup_simulation():
     """Sets up the PyBullet simulation environment with better physics."""
+    logger.info("Setting up simulation environment...")
     physicsClient = p.connect(p.GUI)
     p.setAdditionalSearchPath(pybullet_data.getDataPath())
-    p.setGravity(0, 0, -9.81)
+    p.setGravity(0, 0, config.GRAVITY)
     
     # Better physics parameters for more stable simulation
     p.setPhysicsEngineParameter(
-        fixedTimeStep=1./240.,
-        numSolverIterations=150,
+        fixedTimeStep=config.SIM_TIMESTEP,
+        numSolverIterations=config.SOLVER_ITERATIONS,
         enableConeFriction=True,
         contactBreakingThreshold=0.001
     )
     
     # Load ground plane
     plane_id = p.loadURDF("plane.urdf")
-    p.changeDynamics(plane_id, -1, lateralFriction=1.0, restitution=0.1)
+    p.changeDynamics(plane_id, -1, 
+                    lateralFriction=config.GROUND_LATERAL_FRICTION, 
+                    restitution=config.GROUND_RESTITUTION)
     
     # Add better lighting
     p.configureDebugVisualizer(p.COV_ENABLE_SHADOWS, 1)
     
+    logger.info("Simulation environment ready")
     return physicsClient
 
 def load_robot(base_path):
     """Load the robotic arm."""
-    arm_start_pos = [0, 0, 0]
-    arm_start_orientation = p.getQuaternionFromEuler([0, 0, 0])
+    logger.info("Loading robot arm...")
+    arm_start_pos = config.ARM_START_POS
+    arm_start_orientation = p.getQuaternionFromEuler(config.ARM_START_ORIENTATION)
     robot_id = p.loadURDF(
         os.path.join(base_path, "arm.urdf"), 
         arm_start_pos, 
         arm_start_orientation, 
         useFixedBase=1
     )
+    logger.info(f"Robot loaded (id={robot_id})")
     return robot_id
 
 def create_colored_cubes(num_each_color=1):
     """Create 3 colored cubes evenly spaced in workspace with better physics."""
+    logger.info("Creating colored cubes...")
     cubes = []
-    colors = {
-        'red': [1, 0, 0, 1],
-        'blue': [0, 0, 1, 1],
-        'green': [0, 1, 0, 1]
-    }
+    colors = config.COLOR_RGBA
     
-    # Evenly spaced positions for 3 cubes in a line
-    evenly_spaced_positions = [
-        [0.3, 0.2, 0.025],   # Left cube
-        [0.4, 0.25, 0.025],  # Center cube
-        [0.5, 0.2, 0.025]    # Right cube
-    ]
+    # Use spawn positions from config
+    evenly_spaced_positions = config.CUBE_SPAWN_POSITIONS
     
-    for idx, (color_name, rgba) in enumerate(colors.items()):
+    # Randomize which color goes to which position to avoid a fixed layout
+    color_items = list(colors.items())
+    random.shuffle(color_items)
+    for idx, (color_name, rgba) in enumerate(color_items):
         x, y, z = evenly_spaced_positions[idx]
 
-        # Load cube with better physics properties
-        cube_id = p.loadURDF("cube.urdf", [x, y, z], globalScaling=0.055)
+        # Load cube with better physics properties from config
+        cube_id = p.loadURDF("cube.urdf", [x, y, z], globalScaling=config.CUBE_SCALE)
 
         # Better dynamics for stable grasping
         p.changeDynamics(
             cube_id, -1,
-            mass=0.018,
-            lateralFriction=1.4,
-            spinningFriction=0.02,
-            restitution=0.1
+            mass=config.CUBE_MASS,
+            lateralFriction=config.CUBE_LATERAL_FRICTION,
+            spinningFriction=config.CUBE_SPINNING_FRICTION,
+            restitution=config.CUBE_RESTITUTION
         )
 
         # Change color
@@ -248,47 +263,51 @@ def create_colored_cubes(num_each_color=1):
             'position': [x, y, z]
         })
 
-        print(f"Created {color_name} cube at ({x:.2f}, {y:.2f}, {z:.2f})")
+        logger.info(f"Created {color_name} cube at ({x:.2f}, {y:.2f}, {z:.2f})")
     
     return cubes
 
 def create_target_bases():
     """Create bigger colored target bases closer to the arm."""
+    logger.info("Creating target bases...")
     bases = []
-    base_configs = {
-        'red': {'pos': [-0.25, 0.45, 0.01], 'color': [1, 0, 0, 1]},
-        'blue': {'pos': [0.0, 0.5, 0.01], 'color': [0, 0, 1, 1]},
-        'green': {'pos': [0.25, 0.45, 0.01], 'color': [0, 1, 0, 1]}
-    }
     
-    for color_name, config in base_configs.items():
-        # Create bigger cylinder as base
+    # Build base configs from the centralized config module
+    base_configs = {}
+    for color_name, pos in config.BASE_LOCATIONS.items():
+        base_configs[color_name] = {
+            'pos': [pos[0], pos[1], config.BASE_HEIGHT / 2],
+            'color': config.COLOR_RGBA[color_name]
+        }
+    
+    for color_name, base_cfg in base_configs.items():
+        # Create bigger cylinder as base using config values
         visual_shape = p.createVisualShape(
             shapeType=p.GEOM_CYLINDER,
-            radius=0.12,  # Bigger radius (was 0.075)
-            length=0.02,
-            rgbaColor=config['color']
+            radius=config.BASE_RADIUS,
+            length=config.BASE_HEIGHT,
+            rgbaColor=base_cfg['color']
         )
         collision_shape = p.createCollisionShape(
             shapeType=p.GEOM_CYLINDER,
-            radius=0.12,  # Bigger radius
-            height=0.02
+            radius=config.BASE_RADIUS,
+            height=config.BASE_HEIGHT
         )
         
         base_id = p.createMultiBody(
             baseMass=0,
             baseCollisionShapeIndex=collision_shape,
             baseVisualShapeIndex=visual_shape,
-            basePosition=config['pos']
+            basePosition=base_cfg['pos']
         )
         
         bases.append({
             'id': base_id,
             'color': color_name,
-            'position': config['pos']
+            'position': base_cfg['pos']
         })
         
-        print(f"Created {color_name} base at {config['pos']}")
+        logger.info(f"Created {color_name} base at {base_cfg['pos']}")
     
     return bases
 
@@ -338,16 +357,18 @@ def set_gripper(robot_id, joint_info, open_gripper):
     left_finger = joint_info['gripper_base_to_left_finger']['index']
     right_finger = joint_info['gripper_base_to_right_finger']['index']
     
-    target_pos = 0.0 if open_gripper else 0.03
-    force = 50 if open_gripper else 150  # More force when closing
+    target_pos = config.GRIPPER_OPEN_POS if open_gripper else config.GRIPPER_CLOSE_POS
+    force = config.GRIPPER_OPEN_FORCE if open_gripper else config.GRIPPER_CLOSE_FORCE
     
     p.setJointMotorControl2(robot_id, left_finger, p.POSITION_CONTROL, 
-                           targetPosition=target_pos, force=force, maxVelocity=0.5)
+                           targetPosition=target_pos, force=force, 
+                           maxVelocity=config.GRIPPER_MAX_VELOCITY)
     p.setJointMotorControl2(robot_id, right_finger, p.POSITION_CONTROL, 
-                            targetPosition=target_pos, force=force, maxVelocity=0.5)
+                            targetPosition=target_pos, force=force, 
+                            maxVelocity=config.GRIPPER_MAX_VELOCITY)
     
     # More time for gripper action
-    wait_steps(120)
+    wait_steps(config.GRIPPER_SETTLE_STEPS)
 
 def get_joint_info(robot_id):
     """Get joint information."""

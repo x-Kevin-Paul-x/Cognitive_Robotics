@@ -1,9 +1,16 @@
 import math
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
+import logging
 
 import numpy as np
 import pybullet as p
+
+# Import configuration
+import config
+
+# Set up logging
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -23,13 +30,14 @@ class PathPlanner:
     """
 
     def __init__(self, robot_id: int, end_effector_index: int,
-                 table_height: float = 0.0,
-                 nominal_clearance: float = 0.25):
+                 table_height: float = None,
+                 nominal_clearance: float = None):
         self.robot_id = robot_id
         self.ee_index = end_effector_index
         self.obstacle_ids: List[int] = []
-        self.table_height = table_height
-        self.nominal_clearance = nominal_clearance
+        self.table_height = table_height if table_height is not None else config.TABLE_HEIGHT
+        self.nominal_clearance = nominal_clearance if nominal_clearance is not None else config.NOMINAL_CLEARANCE
+        logger.debug(f"PathPlanner initialized with table_height={self.table_height}, clearance={self.nominal_clearance}")
 
     # ----------------------------- Utilities -----------------------------
     @staticmethod
@@ -50,12 +58,15 @@ class PathPlanner:
         self.obstacle_ids = list(body_ids)
 
     def _max_obstacle_height_near_path(self, a_xy: Tuple[float, float], b_xy: Tuple[float, float],
-                                       radius: float = 0.15) -> float:
+                                       radius: float = None) -> float:
         """Estimate max obstacle top height near the straight XY corridor from a to b.
 
         Very conservative: checks obstacle base Z + a cube height margin if centroid near segment.
         Increased radius for better clearance.
         """
+        if radius is None:
+            radius = config.OBSTACLE_RADIUS
+            
         if not self.obstacle_ids:
             return self.table_height
 
@@ -78,9 +89,8 @@ class PathPlanner:
                 continue
             px, py, pz = pos
             if point_seg_dist(px, py) <= radius:
-                # Cubes are ~0.05 tall (globalScaling=0.05 -> cube side ~0.05m), bases ~0.02
-                # Add a buffer margin for safety.
-                top = max(pz + 0.08, self.table_height)
+                # Add a buffer margin for safety using config
+                top = max(pz + config.OBSTACLE_HEIGHT_MARGIN, self.table_height)
                 max_h = max(max_h, top)
         return max_h
 
